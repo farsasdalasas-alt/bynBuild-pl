@@ -1,0 +1,6 @@
+F Engine Test 0.1.4 - asset notices
+
+LICENSE BLOCKER: the origin and license of the character model, clothes, hair,
+textures, skeleton, animations and icons are NOT proven. No author or license is
+claimed for them. Internal test only - do not distribute.
+Godot Engine and its third-party components are listed below.

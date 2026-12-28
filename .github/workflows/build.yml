@@ -1,0 +1,173 @@
+name: build-apk
+on: workflow_dispatch
+jobs:
+  apk:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # draft release; also reads files of old runs
+      actions: write # delete this workflow's old "apk" artifacts
+    steps:
+      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/setup-java@c1e323688fd81a25caa38c78aa6df2d33d3e20d9 # v4.8.0
+        with: {distribution: temurin, java-version: 17}
+      - name: sdk
+        run: yes | $ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager "build-tools;36.1.0" "platforms;android-36"
+      - name: build
+        id: build
+        shell: bash
+        run: |
+          set -euo pipefail
+          exec > >(tee build.log) 2>&1
+          trap 'if [ -f states.txt ]; then cat states.txt >> "$GITHUB_STEP_SUMMARY"; fi' EXIT
+          # throwaway test key: new on every build, never uploaded or printed
+          PASS=$(openssl rand -hex 24); echo "::add-mask::$PASS"
+          keytool -genkeypair -keystore "$RUNNER_TEMP/k.jks" -storepass "$PASS" -keypass "$PASS" -alias f -keyalg RSA -keysize 3072 -validity 365 -dname "CN=F Engine Test" >/dev/null 2>&1
+          export GODOT_ANDROID_KEYSTORE_RELEASE_PATH="$RUNNER_TEMP/k.jks" GODOT_ANDROID_KEYSTORE_RELEASE_USER=f GODOT_ANDROID_KEYSTORE_RELEASE_PASSWORD="$PASS"
+          B=https://github.com/godotengine/godot-builds/releases/download/4.8-stable
+          curl -fsSLO $B/Godot_v4.8-stable_linux.x86_64.zip
+          echo "3b56f9fe8f0ea24c9af9ed820d6f7897664aef4aa0fba5fa8cfc2ed6022782bba1a7a1ca69b940e680b0e942b3e154c651db1609c9eb9c96f31f2fad8352193b  Godot_v4.8-stable_linux.x86_64.zip" | sha512sum -c -
+          unzip -q Godot_v4.8-stable_linux.x86_64.zip
+          curl -fsSLo t.tpz $B/Godot_v4.8-stable_export_templates.tpz
+          echo "1a9f118018565249d83751c9278940b08c1c00bf5c02951a55741a122cefed497fe7178832ec3818b3887f7adab03b0e4f07b0526080325292d2a08679f7e307  t.tpz" | sha512sum -c -
+          T=~/.local/share/godot/export_templates/4.8.stable; mkdir -p $T ~/.config/godot; unzip -qj t.tpz -d $T
+          printf '[gd_resource type="EditorSettings" format=3]\n[resource]\nexport/android/android_sdk_path="%s"\nexport/android/java_sdk_path="%s"\n' $ANDROID_HOME $JAVA_HOME > ~/.config/godot/editor_settings-4.8.tres
+          G=./Godot_v4.8-stable_linux.x86_64
+          $G --headless --import
+          timeout 180 $G --headless --fixed-fps 60 -s res://tools/test_states.gd 2>&1 | tee states.txt
+          grep -q "^RESULT PASS" states.txt
+          if grep -q "SCRIPT ERROR" states.txt; then exit 1; fi
+          $G --headless --export-release Android app.apk
+          test -s app.apk
+          # structure check: a real, signed Android package
+          unzip -tq app.apk
+          unzip -Z1 app.apk > apk_files.txt
+          for f in AndroidManifest.xml classes.dex lib/arm64-v8a/libgodot_android.so; do
+            grep -qxF "$f" apk_files.txt || { echo "::error::APK has no $f"; exit 1; }
+          done
+          "$ANDROID_HOME/build-tools/36.1.0/apksigner" verify app.apk
+          "$ANDROID_HOME/build-tools/36.1.0/aapt2" dump badging app.apk > badging.txt
+          grep "^package:" badging.txt
+          ls -l app.apk
+          sha256sum app.apk | tee app.apk.sha256
+      # BynBuild looks for an Actions artifact. Same name and file as the original workflow.
+      # Reached only if the build step passed, which requires RESULT PASS.
+      - name: clean old apk artifacts
+        id: clean
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' 2>&1 | tee cleanup.log
+          import json, os, re, sys, urllib.error, urllib.request
+
+          API = os.environ.get("GITHUB_API_URL", "https://api.github.com")
+          REPO = os.environ["GITHUB_REPOSITORY"]
+          RUN = int(os.environ["GITHUB_RUN_ID"])
+          WORKFLOW = os.environ["GITHUB_WORKFLOW_REF"].split("@")[0].rsplit("/", 1)[1]
+
+          def call(method, url):
+              req = urllib.request.Request(url, method=method, headers={
+                  "Authorization": "Bearer " + os.environ["GH_TOKEN"],
+                  "Accept": "application/vnd.github+json"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  body = r.read()
+                  return (json.loads(body) if body else None), r.headers.get("Link") or ""
+
+          def pages(path, key):
+              url = f"{API}/repos/{REPO}/{path}?per_page=100"
+              while url:
+                  data, link = call("GET", url)
+                  yield from data[key]
+                  nxt = re.search(r'<([^>]+)>;\s*rel="next"', link)
+                  url = nxt.group(1) if nxt else None
+
+          seen = {}
+          def is_engine_test(sha):
+              # the same workflow file may have built other projects: require a Godot project
+              if sha not in seen:
+                  try:
+                      call("GET", f"{API}/repos/{REPO}/contents/project.godot?ref={sha}")
+                      seen[sha] = True
+                  except urllib.error.HTTPError as e:
+                      if e.code != 404:
+                          raise
+                      seen[sha] = False
+              return seen[sha]
+
+          def main():
+              runs = {r["id"]: r["head_sha"] for r in pages(f"actions/workflows/{WORKFLOW}/runs", "workflow_runs")}
+              # read every page before deleting, so that deletions cannot shift the pages
+              arts = list(pages("actions/artifacts", "artifacts"))
+              mine = [a for a in arts
+                      if a["name"] == "apk" and not a["expired"]
+                      and a["workflow_run"]["id"] in runs and a["workflow_run"]["id"] != RUN
+                      and is_engine_test(runs[a["workflow_run"]["id"]])]
+              mine.sort(key=lambda a: (a["created_at"], a["id"]), reverse=True)
+              print(f"artifacts in repo: {len(arts)}; old engine-test apk artifacts: {len(mine)}")
+              if mine:
+                  print(f"KEEP id={mine[0]['id']} created={mine[0]['created_at']}")
+              for a in mine[1:]:
+                  call("DELETE", f"{API}/repos/{REPO}/actions/artifacts/{a['id']}")
+                  print(f"DELETED id={a['id']} created={a['created_at']} bytes={a['size_in_bytes']}")
+
+          try:
+              main()
+          except Exception as e:
+              print(f"::error::Artifact cleanup failed, nothing further was deleted: {e}")
+              sys.exit(1)
+          PY
+      - name: upload apk
+        id: upload
+        # still try the upload if only the cleanup failed (the job stays failed)
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: apk
+          path: app.apk
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+      # download what was really uploaded and prove that the APK is inside it
+      - name: verify bundle
+        if: ${{ !cancelled() && steps.upload.outcome == 'success' }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ARTIFACT_ID: ${{ steps.upload.outputs.artifact-id }}
+        run: |
+          set -euo pipefail
+          exec > >(tee bundle.log) 2>&1
+          echo "artifacts of this run:"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts" --jq '.artifacts[] | "\(.name) id=\(.id) bytes=\(.size_in_bytes)"'
+          gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$ARTIFACT_ID/zip" > "$RUNNER_TEMP/bundle.zip"
+          echo "files inside artifact apk:"
+          unzip -Z1 "$RUNNER_TEMP/bundle.zip" | tee bundle_files.txt
+          grep -qxF app.apk bundle_files.txt || { echo "::error::app.apk is not inside the artifact"; exit 1; }
+          unzip -p "$RUNNER_TEMP/bundle.zip" app.apk | cmp - app.apk
+          echo "BUNDLE OK: app.apk inside artifact is identical to the exported APK"
+          cat bundle_files.txt >> "$GITHUB_STEP_SUMMARY"
+      - name: explain upload failure
+        if: ${{ failure() && steps.upload.outcome == 'failure' }}
+        run: |
+          echo "::error::APK was built but NOT uploaded as an artifact. If the message above says the storage quota is hit: GitHub recalculates usage every 6-12 hours or longer, and artifacts of other repositories also count. A copy of app.apk goes to the draft release in the next step."
+      # Logs (and a second copy of the APK) go to a DRAFT release, even if the upload above fails.
+      - name: deliver
+        if: always()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STATUS: ${{ job.status }}
+          BUILD: ${{ steps.build.outcome }}
+        run: |
+          set -euo pipefail
+          files=()
+          for f in states.txt build.log cleanup.log bundle.log; do if [ -f "$f" ]; then files+=("$f"); fi; done
+          if [ "$BUILD" = success ]; then
+            grep -q "^RESULT PASS" states.txt
+            files+=(app.apk app.apk.sha256)
+          fi
+          gh release create "test-0.1.4-run$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT" "${files[@]}" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --draft \
+            --title "Engine Test 0.1.4 run $GITHUB_RUN_NUMBER: $STATUS" \
+            --notes "Internal test only. Asset licenses are not proven: do not publish."
